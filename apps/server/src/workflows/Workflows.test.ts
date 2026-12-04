@@ -4470,3 +4470,65 @@ it.effect("one run moving sends a watcher an update about that run, not the whol
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.effect(
+  "a retired run's signalled wait does not fail the sweep, and wakes once its version returns",
+  () =>
+    Effect.gen(function* () {
+      const { boot, agents } = yield* harness();
+      // Start a run on `fix@1` and leave it waiting on an agent turn.
+      const retiredId = yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start(
+            "fix",
+            { project: "p1", issue: "https://github.com/me/app/issues/9" },
+            { idempotencyKey: "retired-wake-1" },
+          );
+          yield* agents.started(runId, "write/0");
+          yield* workflows.waitFor(runId, status("waiting"));
+          // Let the run suspend cleanly on the turn wait before the server restarts.
+          yield* TestClock.adjust("5 seconds");
+          return runId;
+        }),
+        [fix, gate],
+      );
+
+      // Reboot without `fix@1` registered: the run is now retired. Its agent turn ends without output,
+      // signalling the wait. Sweeping must not fail or starve other registered workflows.
+      yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          yield* workflows.sweep;
+          yield* agents.end(retiredId, "write/0", { reply: "not done yet" });
+          yield* TestClock.adjust("1 minute");
+          const swept = yield* Effect.exit(workflows.sweep);
+          assert.isTrue(Exit.isSuccess(swept), `sweep failed on retired wait: ${String(swept)}`);
+          const active = yield* workflows.start(
+            "gate",
+            { gate: "east" },
+            { idempotencyKey: "alive-1" },
+          );
+          yield* workflows.waitFor(active.runId, status("waiting"));
+          yield* workflows.signal({ runId: active.runId, wait: "through" }, "go", { id: "g1" });
+          yield* workflows.waitFor(active.runId, status("completed"));
+          const retired = yield* workflows.get(retiredId);
+          assert.isTrue(retired.run.retired);
+          assert.equal(retired.run.status, "waiting");
+        }),
+        [gate],
+      );
+
+      // Once `fix@1` is registered again, the next sweep delivers the preserved wake and the step
+      // immediately prompts the same thread for its missing structured result.
+      yield* boot(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          yield* workflows.sweep;
+          const correction = yield* agents.started(retiredId, "write/0/correct/0");
+          assert.include(correction.prompt, "without an accepted result");
+        }),
+        [fix, gate],
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
